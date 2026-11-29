@@ -1,0 +1,8 @@
+{
+  "wind":      { "type": "slider", "text": "Vjetar (%)",               "value": 100, "min": 0,  "max": 250, "step": 5 },
+  "sharp":     { "type": "slider", "text": "Izoštravanje (%)",         "value": 40,  "min": 0,  "max": 150, "step": 5 },
+  "rays":      { "type": "slider", "text": "Zrake svjetla (%)",        "value": 100, "min": 0,  "max": 200, "step": 5 },
+  "particles": { "type": "slider", "text": "Pelud i latice (%)",       "value": 100, "min": 0,  "max": 200, "step": 5 },
+  "fps":       { "type": "slider", "text": "FPS limit",                "value": 60,  "min": 15, "max": 144, "step": 1 },
+  "scale":     { "type": "slider", "text": "Render rezolucija (%)",    "value": 100, "min": 25, "max": 100, "step": 5 }
+}
