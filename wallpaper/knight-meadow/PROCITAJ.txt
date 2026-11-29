@@ -1,0 +1,20 @@
+KNIGHT'S REST - live wallpaper za Odyssey Neo G9 57" (7680x2160)
+
+LIVELY WALLPAPER (besplatno, Microsoft Store):
+  1. Otvori Lively -> povuci ovaj ZIP u prozor (ili "+" -> odaberi ZIP).
+  2. Klikni na wallpaper -> postavi na monitor.
+  3. Desni klik na wallpaper -> "Customise" -> klizači:
+       Vjetar, Izoštravanje, Zrake svjetla, Pelud i latice, FPS limit, Render rezolucija.
+
+MAKSIMALNA KVALITETA (jaka grafička):
+  - Render rezolucija 100 %  (puni 7680x2160, 1:1 piksela)
+  - FPS 60  (više ne donosi vidljivu razliku za vjetar, a troši struju)
+  - Izoštravanje 30-60 %  (iznad toga se vide oštri rubovi/aureole)
+  - Windows: Postavke -> Zaslon -> Skaliranje može biti bilo koje; render prati stvarne piksele.
+  - Lively -> Settings -> Performance: kad je druga aplikacija preko cijelog ekrana stavi "Pause" (štedi GPU u igrama).
+
+WALLPAPER ENGINE (Steam):
+  Wallpaper Editor -> Create Wallpaper -> odaberi index.html.
+
+PREGLEDNIK (test): dvoklik na index.html, podešavanje preko adrese:
+  index.html?wind=1.4&sharp=0.5&fps=60

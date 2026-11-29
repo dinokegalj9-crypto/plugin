@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="hr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knight's Rest</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b1408; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; color: #cfe3b5; font: 16px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err">WebGL nije dostupan.</div>
+<script src="textures.js"></script>
+<script>
+/*
+  Knight's Rest — live wallpaper, 7680×2160 (32:9)
+  U Livelyju: klizači pod "Customise". U pregledniku: URL parametri (npr. index.html?wind=1.4&fps=60):
+    wind      jačina vjetra            (default 1.0)
+    fps       limit sličica            (default 60)
+    scale     render rezolucija 0.25–1 (default 1)
+    particles gustoća čestica 0–2      (default 1)
+    rays      jačina zraka svjetla 0–2 (default 1)
+    sharp     izoštravanje 0–1.5       (default 0.4)
+*/
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(Q.get(k)); return Number.isFinite(v) ? v : d; };
+const CFG = {
+  wind: num('wind', 1.0),
+  fps: num('fps', 60),
+  scale: Math.min(1, Math.max(0.25, num('scale', 1))),
+  particles: Math.max(0, num('particles', 1)),
+  rays: num('rays', 1.0),
+  sharp: num('sharp', 0.4),
+};
+let resizeHook = () => {};
+// Lively Wallpaper calls this for every slider in LivelyProperties.json
+window.livelyPropertyListener = (name, val) => {
+  const v = parseFloat(val);
+  if (name === 'wind') CFG.wind = v / 100;
+  else if (name === 'rays') CFG.rays = v / 100;
+  else if (name === 'particles') CFG.particles = v / 100;
+  else if (name === 'sharp') CFG.sharp = v / 100;
+  else if (name === 'fps') CFG.fps = v;
+  else if (name === 'scale') { CFG.scale = Math.min(1, Math.max(0.25, v / 100)); resizeHook(); }
+};
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false, powerPreference: 'high-performance' });
+if (!gl) { document.getElementById('err').style.display = 'grid'; throw new Error('no webgl'); }
+
+const COMMON = `
+precision highp float;
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  float a = hash(i), b = hash(i + vec2(1.0, 0.0)), c = hash(i + vec2(0.0, 1.0)), d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ v += a * noise(p); p = p * 2.03 + 17.1; a *= 0.5; } return v; }
+// wind gust field — rolls left → right across the scene
+float gustAt(vec2 p, float t){ return smoothstep(0.30, 0.85, fbm(vec2(p.x * 0.55 - t * 0.21, p.y * 0.9 + t * 0.025))); }
+// god-ray field: light from the upper right
+float raysAt(vec2 p, float t){
+  float s = p.x * 0.736 + p.y * 0.677;
+  float r = fbm(vec2(s * 7.0, t * 0.035)) ;
+  r = smoothstep(0.52, 0.78, r) * (0.6 + 0.4 * noise(vec2(s * 3.0 - t * 0.05, 0.0)));
+  return r * smoothstep(1.05, 0.05, p.y);
+}
+`;
+
+const BG_VS = `
+attribute vec2 aPos; varying vec2 vUv;
+void main(){ vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const BG_FS = COMMON + `
+uniform sampler2D uImg, uMask;
+uniform float uTime, uWind, uRays, uSharp;
+uniform vec2 uImgSize;
+varying vec2 vUv;
+void main(){
+  vec2 uv = vUv;
+  float t = uTime;
+  float asp = uImgSize.x / uImgSize.y;
+  vec2 p = vec2(uv.x * asp, uv.y);
+  vec2 PX = 1.0 / uImgSize;                // one source pixel in uv
+  vec4 m = texture2D(uMask, uv);
+  float gust = gustAt(p, t);
+
+  // meadow: coherent patches swaying, amplified by passing gusts
+  float g = m.r;
+  float sway = sin(t * 1.9 + p.x * 7.0 + fbm(p * vec2(5.0, 12.0) + t * 0.35) * 6.0) * 0.55
+             + (noise(vec2(p.x * 18.0 - t * 1.5, p.y * 26.0)) - 0.5) * 0.9;
+  vec2 offG = vec2(sway * (3.0 + 9.0 * gust) + gust * 6.0, sway * 1.2 * gust) * g;
+
+  // canopy, three layers: whole branches swaying, leaf clusters drifting, single leaves fluttering
+  float l = m.g;
+  float gc = gustAt(p * vec2(1.0, 0.6) + vec2(0.0, 3.1), t * 1.15);   // canopy gusts arrive slightly out of phase with the meadow
+  vec2 branch = vec2(sin(t * 0.85 + p.x * 1.3 + p.y * 2.2),
+                     0.45 * sin(t * 0.67 + p.x * 1.7 + 1.3)) * (0.5 + gc * 1.3) * 7.5;
+  vec2 q = p * 4.5;
+  vec2 cluster = vec2(noise(q + vec2(t * 0.8, 0.0)) - 0.5, noise(q + vec2(5.2, t * 0.65)) - 0.5) * vec2(16.0, 9.0) * (0.6 + gc);
+  vec2 flutter = vec2(noise(p * 16.0 + vec2(t * 2.6, 0.0)) - 0.5, noise(p * 16.0 + vec2(9.1, t * 2.2)) - 0.5) * 5.0 * (0.4 + gc);
+  vec2 offL = (branch + cluster + flutter + vec2(gc * 8.0, gc * 2.5)) * l;
+
+  vec2 off = (offG + offL) * uWind * PX;
+  // never drag the knight into the grass (or grass into the knight)
+  off *= texture2D(uMask, uv - off).a * m.a;
+  vec2 su = clamp(uv - off, vec2(0.0), vec2(1.0));
+  vec3 col = texture2D(uImg, su).rgb;
+  if (uSharp > 0.001) {   // light unsharp mask on the source texels, clamped to avoid halos
+    vec3 nb = texture2D(uImg, su + vec2(0.0, PX.y)).rgb + texture2D(uImg, su - vec2(0.0, PX.y)).rgb
+            + texture2D(uImg, su + vec2(PX.x, 0.0)).rgb + texture2D(uImg, su - vec2(PX.x, 0.0)).rgb;
+    col = clamp(col + clamp(col - nb * 0.25, -0.08, 0.08) * uSharp * 1.6, 0.0, 1.0);
+  }
+
+  // light play: grass shows lighter undersides when a gust bends it, leaves glitter
+  col *= 1.0 + g * gust * 0.06 * uWind;
+  col *= 1.0 + l * (noise(p * 38.0 + vec2(t * 2.2, t * 1.1)) - 0.5) * 0.11 * (0.6 + gc);
+  col *= 1.0 + l * gc * 0.045 * uWind;   // leaves flip their pale undersides in a gust
+
+  // drifting valley mist around the castle
+  float fog = m.b * fbm(p * vec2(3.0, 9.0) + vec2(-t * 0.018, t * 0.004));
+  col = mix(col, vec3(0.86, 0.92, 0.95), fog * 0.16);
+
+  // breathing sun shafts
+  float r = raysAt(p, t) * uRays;
+  col += vec3(1.0, 0.93, 0.70) * r * 0.075 * (0.65 + 0.35 * m.a);
+
+  // fine animated grain hides upscale smoothness
+  col += (hash(uv * uImgSize + fract(t * 7.0) * 91.7) - 0.5) * 0.012;
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+const PT_VS = COMMON + `
+attribute vec4 aA;   // x, y, depth, type
+attribute vec4 aB;   // speed, bobFreq, phase, hue
+uniform float uTime, uWind, uScale, uDensity;
+uniform vec2 uImgSize;
+varying float vAlpha; varying vec3 vCol; varying float vType;
+void main(){
+  float t = uTime, type = aA.w, depth = aA.z;
+  if (fract(aB.z * 7.31 + aA.y * 3.7) * 2.0 >= uDensity) { gl_Position = vec4(3.0, 3.0, 3.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; vCol = vec3(0.0); vType = 0.0; return; }
+  float asp = uImgSize.x / uImgSize.y;
+  vec2 p0 = vec2(aA.x * asp, aA.y);
+  float gust = gustAt(p0, t);
+  float x, y, size; vec3 col; float alpha;
+  if (type < 0.5) {            // pollen / dust motes
+    x = fract(aA.x + t * aB.x * 0.0025 * (0.5 + uWind));
+    y = aA.y + sin(t * aB.y + aB.z) * 0.02 + cos(t * aB.y * 0.37 + aB.z * 2.0) * 0.012;
+    y = 0.08 + fract(y - t * 0.0012 * aB.x);   // very slow rise
+    y = y * 0.9;
+    size = mix(2.5, 7.0, depth);
+    float tw = 0.55 + 0.45 * sin(t * (1.0 + aB.y) + aB.z * 6.0);
+    float lit = raysAt(vec2(x * asp, y), t);
+    alpha = (0.25 + 0.75 * lit) * tw * mix(0.5, 1.0, depth);
+    col = vec3(1.0, 0.92, 0.65);
+  } else if (type < 1.5) {     // dandelion fluff, carried by the gusts
+    x = fract(aA.x + t * aB.x * 0.011 * (0.4 + uWind) + gust * 0.01);
+    y = aA.y + sin(t * aB.y * 0.6 + aB.z) * 0.035 - gust * 0.02;
+    size = mix(5.0, 15.0, depth);
+    alpha = mix(0.35, 0.8, depth);
+    col = vec3(1.0, 0.99, 0.94);
+  } else {                     // loose petals
+    x = fract(aA.x + t * aB.x * 0.009 * (0.4 + uWind) + gust * 0.008);
+    y = aA.y + sin(t * aB.y + aB.z) * 0.025 + t * 0.0;
+    y = 0.5 + fract((y - 0.5) * 0.5 + t * 0.004 * aB.x) * 0.5;   // slowly settles downward, wraps
+    size = mix(5.0, 11.0, depth) * (0.75 + 0.25 * sin(t * aB.y * 2.0 + aB.z)); // flutter
+    alpha = mix(0.6, 0.95, depth);
+    col = aB.w < 0.33 ? vec3(1.0, 0.86, 0.25) : (aB.w < 0.66 ? vec3(0.98, 0.97, 0.92) : vec3(0.95, 0.45, 0.40));
+  }
+  vType = type; vAlpha = alpha; vCol = col;
+  gl_PointSize = size * uScale;
+  gl_Position = vec4(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}`;
+
+const PT_FS = `
+precision highp float;
+varying float vAlpha; varying vec3 vCol; varying float vType;
+void main(){
+  vec2 c = gl_PointCoord - 0.5;
+  float d = length(c);
+  float a;
+  if (vType < 0.5)      a = exp(-d * d * 22.0);                         // glow
+  else if (vType < 1.5) a = smoothstep(0.5, 0.05, d) * (0.55 + 0.45 * smoothstep(0.18, 0.0, d)); // fluffy core
+  else { vec2 e = c * vec2(1.0, 1.9); a = smoothstep(0.32, 0.22, length(e)); }  // petal ellipse
+  gl_FragColor = vec4(vCol * a * vAlpha, a * vAlpha);                   // premultiplied
+}`;
+
+function shader(type, src){
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(vs, fs){
+  const p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const bgProg = program(BG_VS, BG_FS);
+const ptProg = program(PT_VS, PT_FS);
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+// particles — deterministic seeds so every start looks the same
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const counts = [640, 92, 60];   // max density; uDensity hides the rest
+const yRange = [[0.05, 0.85], [0.35, 0.95], [0.5, 1.0]];
+const A = [], B = [];
+counts.forEach((n, type) => {
+  for (let i = 0; i < n; i++) {
+    const [y0, y1] = yRange[type];
+    A.push(rnd(), y0 + rnd() * (y1 - y0), Math.pow(rnd(), 1.8), type);
+    B.push(0.5 + rnd(), 0.3 + rnd() * 1.4, rnd() * 6.283, rnd());
+  }
+});
+const nPts = A.length / 4;
+const bufA = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufA); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(A), gl.STATIC_DRAW);
+const bufB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(B), gl.STATIC_DRAW);
+
+function texture(img, unit){
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+const load = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+
+Promise.all([load(window.TEX_IMG), load(window.TEX_MASK)]).then(([img, mask]) => {
+  texture(img, 0); texture(mask, 1);
+  const imgSize = [img.naturalWidth, img.naturalHeight];
+
+  // cover-fit the 32:9 image to whatever the screen is
+  let scaleUni = 1;
+  function resize(){
+    const dpr = (window.devicePixelRatio || 1) * CFG.scale;
+    const w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const sa = w / h, ia = imgSize[0] / imgSize[1];
+    let vw = w, vh = h, vx = 0, vy = 0;
+    if (sa > ia) { vh = Math.round(w / ia); vy = Math.round((h - vh) / 2); }
+    else { vw = Math.round(h * ia); vx = Math.round((w - vw) / 2); }
+    gl.viewport(vx, vy, vw, vh);
+    scaleUni = vh / 2160;
+  }
+  addEventListener('resize', resize); resize(); resizeHook = resize;
+
+  const U = (p, n) => gl.getUniformLocation(p, n);
+  const bgU = { sharp: U(bgProg, 'uSharp'), img: U(bgProg, 'uImg'), mask: U(bgProg, 'uMask'), time: U(bgProg, 'uTime'), wind: U(bgProg, 'uWind'), rays: U(bgProg, 'uRays'), size: U(bgProg, 'uImgSize') };
+  const ptU = { density: U(ptProg, 'uDensity'), time: U(ptProg, 'uTime'), wind: U(ptProg, 'uWind'), scale: U(ptProg, 'uScale'), size: U(ptProg, 'uImgSize') };
+  const aPos = gl.getAttribLocation(bgProg, 'aPos');
+  const aA = gl.getAttribLocation(ptProg, 'aA'), aB = gl.getAttribLocation(ptProg, 'aB');
+
+  const t0 = performance.now();
+  let last = 0;
+
+  function render(t){
+
+    gl.disable(gl.BLEND);
+    gl.useProgram(bgProg);
+    gl.uniform1i(bgU.img, 0); gl.uniform1i(bgU.mask, 1);
+    gl.uniform1f(bgU.time, t); gl.uniform1f(bgU.wind, CFG.wind); gl.uniform1f(bgU.rays, CFG.rays); gl.uniform1f(bgU.sharp, CFG.sharp);
+    gl.uniform2f(bgU.size, imgSize[0], imgSize[1]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(aPos);
+
+    if (nPts && CFG.particles > 0.001) {
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.useProgram(ptProg);
+      gl.uniform1f(ptU.time, t); gl.uniform1f(ptU.wind, CFG.wind); gl.uniform1f(ptU.scale, scaleUni); gl.uniform1f(ptU.density, CFG.particles);
+      gl.uniform2f(ptU.size, imgSize[0], imgSize[1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufA); gl.enableVertexAttribArray(aA); gl.vertexAttribPointer(aA, 4, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufB); gl.enableVertexAttribArray(aB); gl.vertexAttribPointer(aB, 4, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, nPts);
+      gl.disableVertexAttribArray(aA); gl.disableVertexAttribArray(aB);
+    }
+  }
+  function draw(now){
+    requestAnimationFrame(draw);
+    if (now - last < 1000 / Math.max(1, CFG.fps) - 1) return;
+    last = now;
+    render((now - t0) / 1000 + 40.0);
+  }
+  if (Q.has('capture')) { window.renderAt = t => { render(t); gl.finish(); }; window.ready = true; }
+  else requestAnimationFrame(draw);
+}).catch(e => { const el = document.getElementById('err'); el.textContent = 'Greška pri učitavanju: ' + e; el.style.display = 'grid'; });
+</script>
+</body>
+</html>

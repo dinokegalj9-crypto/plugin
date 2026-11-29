@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="hr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event Horizon</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; color: #e8d2b0; font: 16px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="err">WebGL nije dostupan.</div>
+<script src="textures.js"></script>
+<script>
+/*
+  Event Horizon — live wallpaper, 7680×2160 (32:9)
+  U Livelyju: klizači pod "Customise". U pregledniku: URL parametri (npr. index.html?spin=1.5&fps=60):
+    spin      brzina diska              (default 1.0)
+    glow      jačina treperenja diska   (default 1.0)
+    particles iskre u orbiti 0–2        (default 1)
+    stars     treperenje zvijezda 0–2   (default 1)
+    sharp     izoštravanje 0–1.5        (default 0.1)
+    fps       limit sličica             (default 60)
+    scale     render rezolucija 0.25–1  (default 1)
+*/
+const Q = new URLSearchParams(location.search);
+const num = (k, d) => { const v = parseFloat(Q.get(k)); return Number.isFinite(v) ? v : d; };
+const CFG = {
+  spin: num('spin', 1.0), glow: num('glow', 1.0), particles: Math.max(0, num('particles', 1)),
+  stars: num('stars', 1.0), sharp: num('sharp', 0.1), fps: num('fps', 60),
+  scale: Math.min(1, Math.max(0.25, num('scale', 1))),
+};
+let resizeHook = () => {};
+window.livelyPropertyListener = (name, val) => {
+  const v = parseFloat(val);
+  if (name === 'scale') { CFG.scale = Math.min(1, Math.max(0.25, v / 100)); resizeHook(); }
+  else if (name === 'fps') CFG.fps = v;
+  else if (name in CFG) CFG[name] = v / 100;
+};
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false, powerPreference: 'high-performance' });
+if (!gl) { document.getElementById('err').style.display = 'grid'; throw new Error('no webgl'); }
+
+// scene geometry in normalised frame units (x 0..1 across, y 0..1 down)
+const GEO = `
+const vec2 C = vec2(0.5784, 0.5161);    // shadow centre
+const float RING = 0.2612;              // photon ring radius (frame-height units)
+const float SLOPE = -0.0867;            // disk centre line slope
+const float LINE0 = 0.5371;             // disk centre line y at C.x
+const float ASP = 32.0 / 9.0;
+`;
+const COMMON = `
+precision highp float;
+${GEO}
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ v += a * noise(p); p = p * 2.03 + 17.1; a *= 0.5; } return v; }
+`;
+
+const BG_VS = `attribute vec2 aPos; varying vec2 vUv;
+void main(){ vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5); gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+const BG_FS = COMMON + `
+uniform sampler2D uImg, uMask;
+uniform float uTime, uSpin, uGlow, uStars, uSharp;
+uniform vec2 uImgSize;
+varying vec2 vUv;
+vec3 tex(vec2 uv){ return texture2D(uImg, clamp(uv, vec2(0.0), vec2(1.0))).rgb; }
+void main(){
+  vec2 uv = vUv;
+  float t = uTime * uSpin;
+  vec4 m = texture2D(uMask, uv);
+  vec2 p = vec2(uv.x * ASP, uv.y);
+  vec2 c = vec2(C.x * ASP, C.y);
+  vec2 d = p - c;
+  float r = length(d);
+  vec2 PX = 1.0 / uImgSize;
+
+  // ---- flow direction per region -------------------------------------------------
+  // front disk: left -> right along the tilted centre line, faster near the hole (Kepler-ish)
+  float ax = abs(d.x) + 0.15;
+  float kep = pow(0.45 / ax, 0.75);
+  vec2 dirDisk = normalize(vec2(1.0, SLOPE));
+  // lensed arcs: circulate around the shadow (top moves right -> left, bottom too)
+  vec2 tang = vec2(d.y, -d.x) / max(r, 1e-4);
+  vec2 dirUp = tang;
+  vec2 dirLo = tang;                       // the whole lensed ring circulates in one sense
+  float kr = pow(RING / max(r, RING), 1.5);
+
+  vec2 flow = dirDisk * m.r * kep + dirUp * m.g * kr * 1.2 + dirLo * m.b * kr * 1.2;   // unit-ish
+
+  // ---- flow-map advection (two phases cross-faded, no stretching) ------------------
+  float period = 2.6;
+  float ph0 = fract(t / period), ph1 = fract(t / period + 0.5);
+  float L = 46.0;                                          // px travelled per cycle
+  vec2 o0 = flow * (ph0 - 0.5) * L * PX;
+  vec2 o1 = flow * (ph1 - 0.5) * L * PX;
+  float w = abs(ph0 - 0.5) * 2.0;
+  vec3 col = mix(tex(uv - o0), tex(uv - o1), w);
+  float mv = clamp(m.r + m.g + m.b, 0.0, 1.0);
+  vec3 still = tex(uv);
+  col = mix(still, col, mv);
+
+  if (uSharp > 0.001) {
+    vec3 nb = tex(uv + vec2(PX.x, 0.0)) + tex(uv - vec2(PX.x, 0.0)) + tex(uv + vec2(0.0, PX.y)) + tex(uv - vec2(0.0, PX.y));
+    col = clamp(col + clamp(col - nb * 0.25, -0.06, 0.06) * uSharp * 1.6, 0.0, 1.0);
+  }
+
+  // ---- orbiting hot spots: brightness carried along the flow -------------------------
+  // disk: coordinate along the band moving right; arcs: angle moving around the hole
+  float along = d.x - t * 0.055 * kep;
+  float across = (p.y - (LINE0 + d.x * SLOPE)) * 18.0;
+  float hd = fbm(vec2(along * 7.0, across * 1.6));
+  float ang = atan(d.y, d.x);
+  float hu = fbm(vec2(ang * 5.0 + t * 0.35 * kr * 3.0, r * 22.0));
+  float hl = fbm(vec2(-ang * 5.0 + t * 0.35 * kr * 3.0, r * 22.0));
+  float hot = m.r * (hd - 0.5) + m.g * (hu - 0.5) + m.b * (hl - 0.5);
+  col *= 1.0 + hot * 0.38 * uGlow;
+  col += vec3(1.0, 0.86, 0.66) * max(hot, 0.0) * 0.06 * uGlow * mv;
+
+  // ---- photon ring: faint flicker -------------------------------------------------
+  float ring = exp(-pow((r - RING) / 0.0035, 2.0));
+  col += vec3(1.0, 0.93, 0.82) * ring * (0.05 + 0.05 * noise(vec2(ang * 12.0 + t * 0.8, t * 0.3))) * uGlow;
+
+  // ---- stars twinkle ----------------------------------------------------------------
+  float tw = noise(uv * uImgSize * 0.02 + vec2(uTime * 1.7, uTime * 1.1));
+  col *= 1.0 + m.a * (tw - 0.5) * 1.1 * uStars;
+
+  col += (hash(uv * uImgSize + fract(uTime * 7.0) * 91.7) - 0.5) * 0.008;   // film grain
+  gl_FragColor = vec4(col, 1.0);
+}`;
+
+// orbiting sparks: drawn on the disk ellipse, hidden behind the shadow on the far side
+const PT_VS = COMMON + `
+attribute vec4 aA;   // radius 0..1, phase, size, brightness
+uniform float uTime, uSpin, uScale, uDensity;
+varying float vAlpha;
+void main(){
+  if (fract(aA.y * 7.31) * 2.0 >= uDensity) { gl_Position = vec4(3.0, 3.0, 3.0, 1.0); gl_PointSize = 0.0; vAlpha = 0.0; return; }
+  float rr = mix(0.33, 1.0, aA.x);                     // radius as fraction of disk semi-major axis
+  float A = 0.93 * rr, B = 0.075 * rr;                 // ellipse semi-axes (frame-height units)
+  float omega = 0.22 * pow(rr, -1.5) * uSpin;          // Kepler
+  float phi = aA.y * 6.2832 + uTime * omega;           // phi=pi/2: nearest point (front, lower)
+  vec2 c = vec2(C.x * ASP, C.y);
+  vec2 q = vec2(-cos(phi) * A, sin(phi) * B);          // front half moves left -> right
+  q.y += q.x * SLOPE;
+  vec2 pos = c + q;
+  float front = sin(phi);
+  float behind = step(front, 0.0) * step(length(pos - c), RING * 1.02);
+  vAlpha = aA.w * (0.55 + 0.45 * front) * (1.0 - behind) * smoothstep(1.0, 0.85, rr);
+  gl_PointSize = aA.z * uScale * (0.8 + 0.4 * front);
+  gl_Position = vec4(pos.x / ASP * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+}`;
+const PT_FS = `precision highp float; varying float vAlpha;
+void main(){ vec2 c = gl_PointCoord - 0.5; float a = exp(-dot(c, c) * 26.0) * vAlpha;
+  gl_FragColor = vec4(vec3(1.0, 0.88, 0.70) * a, a); }`;
+
+function shader(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function program(vs, fs){ const p = gl.createProgram();
+  gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; }
+const bgProg = program(BG_VS, BG_FS), ptProg = program(PT_VS, PT_FS);
+
+const quad = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const PTS = []; for (let i = 0; i < 700; i++) PTS.push(Math.pow(rnd(), 0.7), rnd(), 2 + rnd() * 5, 0.25 + rnd() * 0.75);
+const nPts = PTS.length / 4;
+const ptBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(PTS), gl.STATIC_DRAW);
+
+function texture(img, unit){ const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return t; }
+const load = src => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+
+Promise.all([load(window.TEX_IMG), load(window.TEX_MASK)]).then(([img, mask]) => {
+  texture(img, 0); texture(mask, 1);
+  const imgSize = [img.naturalWidth, img.naturalHeight];
+  let scaleUni = 1;
+  function resize(){
+    const dpr = (window.devicePixelRatio || 1) * CFG.scale;
+    const w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const sa = w / h, ia = imgSize[0] / imgSize[1];
+    let vw = w, vh = h, vx = 0, vy = 0;
+    if (sa > ia) { vh = Math.round(w / ia); vy = Math.round((h - vh) / 2); } else { vw = Math.round(h * ia); vx = Math.round((w - vw) / 2); }
+    gl.viewport(vx, vy, vw, vh); scaleUni = vh / 2160;
+  }
+  addEventListener('resize', resize); resize(); resizeHook = resize;
+
+  const U = (p, n) => gl.getUniformLocation(p, n);
+  const bgU = {}; for (const n of ['uImg','uMask','uTime','uSpin','uGlow','uStars','uSharp','uImgSize']) bgU[n] = U(bgProg, n);
+  const ptU = {}; for (const n of ['uTime','uSpin','uScale','uDensity']) ptU[n] = U(ptProg, n);
+  const aPos = gl.getAttribLocation(bgProg, 'aPos'), aA = gl.getAttribLocation(ptProg, 'aA');
+  const t0 = performance.now(); let last = 0;
+
+  function render(t){
+    gl.disable(gl.BLEND); gl.useProgram(bgProg);
+    gl.uniform1i(bgU.uImg, 0); gl.uniform1i(bgU.uMask, 1);
+    gl.uniform1f(bgU.uTime, t); gl.uniform1f(bgU.uSpin, CFG.spin); gl.uniform1f(bgU.uGlow, CFG.glow);
+    gl.uniform1f(bgU.uStars, CFG.stars); gl.uniform1f(bgU.uSharp, CFG.sharp); gl.uniform2f(bgU.uImgSize, imgSize[0], imgSize[1]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad); gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.disableVertexAttribArray(aPos);
+    if (CFG.particles > 0.001) {
+      gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.useProgram(ptProg);
+      gl.uniform1f(ptU.uTime, t); gl.uniform1f(ptU.uSpin, CFG.spin); gl.uniform1f(ptU.uScale, scaleUni); gl.uniform1f(ptU.uDensity, CFG.particles);
+      gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf); gl.enableVertexAttribArray(aA); gl.vertexAttribPointer(aA, 4, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.POINTS, 0, nPts); gl.disableVertexAttribArray(aA);
+    }
+  }
+  function draw(now){
+    requestAnimationFrame(draw);
+    if (now - last < 1000 / Math.max(1, CFG.fps) - 1) return;
+    last = now; render((now - t0) / 1000 + 20.0);
+  }
+  if (Q.has('capture')) { window.renderAt = t => { render(t); gl.finish(); }; window.ready = true; }
+  else requestAnimationFrame(draw);
+}).catch(e => { const el = document.getElementById('err'); el.textContent = 'Greška pri učitavanju: ' + e; el.style.display = 'grid'; });
+</script>
+</body>
+</html>
