@@ -1,0 +1,11 @@
+EVENT HORIZON - live wallpaper za Odyssey Neo G9 57" (7680x2160)
+
+LIVELY WALLPAPER (besplatno, Microsoft Store):
+  1. Povuci ovaj ZIP u Lively prozor (ili "+" -> odaberi ZIP).
+  2. Klikni na wallpaper -> postavi na monitor.
+  3. Desni klik -> "Customise": brzina diska, treperenje, iskre, zvijezde, FPS, rezolucija.
+
+MAKSIMALNA KVALITETA: Render rezolucija 100 %, FPS 60, Izoštravanje 0-20 %.
+Lively -> Settings -> Performance: "Pause" kad je igra preko cijelog ekrana.
+
+WALLPAPER ENGINE: Wallpaper Editor -> Create Wallpaper -> odaberi index.html.

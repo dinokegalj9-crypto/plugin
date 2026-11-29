@@ -1,0 +1,9 @@
+{
+  "spin":      { "type": "slider", "text": "Brzina diska (%)",          "value": 100, "min": 0,  "max": 300, "step": 5 },
+  "glow":      { "type": "slider", "text": "Treperenje diska (%)",      "value": 100, "min": 0,  "max": 200, "step": 5 },
+  "particles": { "type": "slider", "text": "Iskre u orbiti (%)",        "value": 100, "min": 0,  "max": 200, "step": 5 },
+  "stars":     { "type": "slider", "text": "Treperenje zvijezda (%)",   "value": 100, "min": 0,  "max": 200, "step": 5 },
+  "sharp":     { "type": "slider", "text": "Izoštravanje (%)",          "value": 10,  "min": 0,  "max": 100, "step": 5 },
+  "fps":       { "type": "slider", "text": "FPS limit",                 "value": 60,  "min": 15, "max": 144, "step": 1 },
+  "scale":     { "type": "slider", "text": "Render rezolucija (%)",     "value": 100, "min": 25, "max": 100, "step": 5 }
+}
